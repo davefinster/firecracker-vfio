@@ -824,6 +824,9 @@ impl Vmm {
         config: DevicePassthroughConfig,
     ) -> Result<(), VmmActionError> {
         log_dev_preview_warning("device passthrough hotplug", None);
+        config
+            .backend()
+            .map_err(VmmActionError::DevicePassthroughConfig)?;
         let kvm_vm = self
             .vm
             .as_kvm()

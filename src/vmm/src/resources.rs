@@ -608,12 +608,13 @@ impl VmResources {
     ///
     /// Page faults are more expensive for shared memory mappings, including memfd. For this
     /// reason, guest memory is only backed by a memfd when something outside of Firecracker
-    /// has to see it, which today means a vhost-user-blk device.
+    /// has to see it, which today means a vhost-user-blk device or a vfio-user device.
     fn memfd_required(&self) -> bool {
         self.block
             .devices
             .iter()
             .any(|b| b.lock().expect("Poisoned lock").is_vhost_user())
+            || self.device_passthrough.has_vfio_user()
     }
 
     /// Total size in bytes of guest memory: the given DRAM regions plus the virtio-mem

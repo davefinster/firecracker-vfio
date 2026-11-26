@@ -1,9 +1,12 @@
 // Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+mod backend;
+mod user;
+
 use std::ops::DerefMut;
-use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::os::fd::RawFd;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 
 use arrayvec::ArrayVec;
@@ -11,6 +14,7 @@ use kvm_bindings::{
     KVM_MEM_READONLY, kvm_create_device, kvm_device_type_KVM_DEV_TYPE_VFIO,
     kvm_userspace_memory_region,
 };
+pub use user::VfioUserDevice;
 use vfio_bindings::bindings::vfio::*;
 pub use vfio_ioctls::{
     VfioContainer, VfioDevice as InternalVfioDevice, VfioDeviceFd, VfioRegionInfoCap,
@@ -20,6 +24,8 @@ use vm_allocator::{AddressAllocator, AllocPolicy, RangeInclusive};
 use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
 use vmm_sys_util::eventfd::EventFd;
 use zerocopy::IntoBytes;
+
+pub use self::backend::{VfioBackend, VfioRegionDesc};
 
 use crate::arch::host_page_size;
 use crate::logger::{debug, error, warn};
@@ -82,6 +88,12 @@ pub enum VfioError {
     SparseMmapAreaOutOfRange(u8, u64, u64, u64),
     /// BAR{0} sparse mmap area at gpa {1:#x} size {2:#x} overlaps MSI-X at gpa {3:#x} size {4:#x}
     SparseMmapAreaOverlapsMsixTable(u8, u64, u64, u64, u64),
+    /// Cannot connect to the vfio-user server at {0:?}: {1}
+    VfioUserConnect(PathBuf, vfio_user::Error),
+    /// vfio-user request failed: {0}
+    VfioUser(vfio_user::Error),
+    /// A vfio-user device needs guest memory that it can map shared, for example a microVM booted with a vfio-user device
+    GuestMemoryNotShareable,
 }
 
 /// Each used BAR has exactly one emulated area covering the whole BAR.
@@ -173,7 +185,7 @@ pub struct VfioDevice {
     pub config: DevicePassthroughConfig,
     /// SBDF of the device in the configuration space
     pub sbdf: PciSBDF,
-    device: InternalVfioDevice,
+    device: Box<dyn VfioBackend>,
     bars: VfioBars,
     bar_mappings: Vec<VfioBarMapping>,
     /// Areas of the BARs which are emulated instead of being mapped into the guest.
@@ -193,14 +205,46 @@ impl std::fmt::Debug for VfioDevice {
 }
 
 impl VfioDevice {
-    /// Create new VfioDevice
+    /// Create a VfioDevice for the host PCI device at `host_sbdf`, bound to `vfio-pci`.
     pub fn new(
         container: &Arc<VfioContainer>,
         vm: &Arc<KvmVm>,
         config: DevicePassthroughConfig,
+        host_sbdf: PciSBDF,
         sbdf: PciSBDF,
     ) -> Result<VfioDevice, VfioError> {
-        vfio_init_device(container, vm, config, sbdf)
+        let sysfs_path = format!(
+            "/sys/bus/pci/devices/{:04x}:{:02x}:{:02x}.{:x}",
+            host_sbdf.segment(),
+            host_sbdf.bus(),
+            host_sbdf.device(),
+            host_sbdf.function()
+        );
+        debug!("Opening device at path: {}", sysfs_path);
+
+        let device = InternalVfioDevice::new(
+            Path::new(&sysfs_path),
+            container.clone() as Arc<dyn vfio_ioctls::VfioOps>,
+        )?;
+        vfio_init_device(Box::new(device), vm, config, sbdf)
+    }
+
+    /// Create a VfioDevice for the device served by the vfio-user server listening on `socket`.
+    pub fn new_user(
+        socket: &Path,
+        vm: &Arc<KvmVm>,
+        config: DevicePassthroughConfig,
+        sbdf: PciSBDF,
+    ) -> Result<VfioDevice, VfioError> {
+        let device = VfioUserDevice::connect(socket)?;
+        // Before the guest can enable bus mastering, so the device can always reach it.
+        device.dma_map_guest_memory(vm.guest_memory())?;
+        vfio_init_device(Box::new(device), vm, config, sbdf)
+    }
+
+    /// Whether this is a host device bound to `vfio-pci`, as opposed to a vfio-user device.
+    pub fn is_kernel(&self) -> bool {
+        self.device.is_kernel()
     }
 
     fn maybe_relocate_all_bars(&mut self) {
@@ -310,7 +354,7 @@ impl BusDevice for VfioDevice {
                 self.msix_state.config.read_table(offset, data);
             }
             HandleBarAccessResult::Device { bar_idx, offset } => {
-                let region_size = self.device.get_region_size(bar_idx as u32);
+                let region_size = self.device.region_size(bar_idx as u32);
                 // If this ever fires, we have a bug in emulated area calculation code since
                 // the area expands past the region end
                 assert!(offset + usize_to_u64(data.len()) <= region_size);
@@ -338,7 +382,7 @@ impl BusDevice for VfioDevice {
                 self.msix_state.config.write_table(offset, data);
             }
             HandleBarAccessResult::Device { bar_idx, offset } => {
-                let region_size = self.device.get_region_size(bar_idx as u32);
+                let region_size = self.device.region_size(bar_idx as u32);
                 // If this ever fires, we have a bug in emulated area calculation code since
                 // the area expands past the region end
                 assert!(offset + usize_to_u64(data.len()) <= region_size);
@@ -349,7 +393,7 @@ impl BusDevice for VfioDevice {
     }
 }
 
-fn vfio_device_memory_space_enabled(device: &InternalVfioDevice) -> bool {
+fn vfio_device_memory_space_enabled(device: &dyn VfioBackend) -> bool {
     let command_reg_offset = COMMAND_REG as u64 * 4;
     let mut result: u32 = 0;
     device.region_read(
@@ -360,7 +404,7 @@ fn vfio_device_memory_space_enabled(device: &InternalVfioDevice) -> bool {
     result & COMMAND_MEMORY_SPACE_ENABLE != 0
 }
 
-fn vfio_device_reset_command_reg(device: &InternalVfioDevice) {
+fn vfio_device_reset_command_reg(device: &dyn VfioBackend) {
     let command_reg_offset = COMMAND_REG as u64 * 4;
     let mut reg: u32 = 0;
     device.region_read(
@@ -400,7 +444,7 @@ impl PciDevice for VfioDevice {
 
             // With memory decoding disabled, relocation happens once it is enabled
             // Also skip writes for the BAR size query dance
-            if vfio_device_memory_space_enabled(&self.device) && data != [0xff; 4] {
+            if vfio_device_memory_space_enabled(self.device.as_ref()) && data != [0xff; 4] {
                 let bar_idx = if self.bars.vmm_bars.bar_idx_valid(bar_idx) {
                     bar_idx
                 } else {
@@ -435,13 +479,13 @@ impl PciDevice for VfioDevice {
             // This is special write that can force us to relocate BARs
             handled = true;
 
-            let mem_enabled_before = vfio_device_memory_space_enabled(&self.device);
+            let mem_enabled_before = vfio_device_memory_space_enabled(self.device.as_ref());
 
             let config_offset = reg_idx as u64 * 4 + offset as u64;
             self.device
                 .region_write(VFIO_PCI_CONFIG_REGION_INDEX, data, config_offset);
 
-            if !mem_enabled_before && vfio_device_memory_space_enabled(&self.device) {
+            if !mem_enabled_before && vfio_device_memory_space_enabled(self.device.as_ref()) {
                 self.maybe_relocate_all_bars();
             }
         } else {
@@ -813,6 +857,9 @@ struct VfioBarInfo {
     bar_value: u32,
     flags: u32,
     size: u64,
+    /// File which `mmap`s the region, and the offset of the region in it. Only meaningful with
+    /// `VFIO_REGION_INFO_FLAG_MMAP` set in `flags`.
+    mmap_fd: RawFd,
     offset: u64,
     caps: Vec<VfioRegionInfoCap>,
 }
@@ -821,8 +868,9 @@ struct VfioBarInfo {
 #[derive(Debug, Clone, Copy)]
 struct VfioBarMappableArea {
     gpa: u64,
-    /// Offset to use when mmapping the vfio device fd in order to get the needed part of the
-    /// region/BAR
+    /// File to `mmap` the area from
+    fd: RawFd,
+    /// Offset to use when mmapping `fd` in order to get the needed part of the region/BAR
     vfio_fd_offset: u64,
     size: u64,
     prot: i32,
@@ -960,6 +1008,7 @@ fn vfio_calculate_bar_areas(
                         }
                         mmappable_areas.push(VfioBarMappableArea {
                             gpa,
+                            fd: bar_info.mmap_fd,
                             vfio_fd_offset: bar_info.offset + area.offset,
                             size: area.size,
                             prot,
@@ -983,6 +1032,7 @@ fn vfio_calculate_bar_areas(
                     if msix_table_offset != 0 {
                         mmappable_areas.push(VfioBarMappableArea {
                             gpa: bar_gpa,
+                            fd: bar_info.mmap_fd,
                             vfio_fd_offset: bar_info.offset,
                             size: msix_table_offset,
                             prot,
@@ -993,6 +1043,7 @@ fn vfio_calculate_bar_areas(
                     if last_area_size != 0 {
                         mmappable_areas.push(VfioBarMappableArea {
                             gpa: bar_gpa + offset,
+                            fd: bar_info.mmap_fd,
                             vfio_fd_offset: bar_info.offset + offset,
                             size: last_area_size,
                             prot,
@@ -1131,7 +1182,6 @@ fn vfio_maybe_relocate_all_bars(device: &mut VfioDevice) {
 /// Mmaps the area of the device BAR and creates a sets the KVM memory region for it, giving guest
 /// direct access to that memory.
 fn vfio_map_bar_mapping(
-    device: &impl AsRawFd,
     vm: &KvmVm,
     area: &VfioBarMappableArea,
     slot: u32,
@@ -1144,7 +1194,7 @@ fn vfio_map_bar_mapping(
             u64_to_usize(area.size),
             area.prot,
             libc::MAP_SHARED,
-            device.as_raw_fd(),
+            area.fd,
             #[allow(clippy::cast_possible_wrap)]
             {
                 area.vfio_fd_offset as libc::off_t
@@ -1201,7 +1251,6 @@ fn vfio_map_bar_mapping(
 fn vfio_create_bar_mappings_from_areas(
     vm: &KvmVm,
     areas: &[VfioBarMappableArea],
-    device: &impl AsRawFd,
     first_area_slot: u32,
 ) -> Result<Vec<VfioBarMapping>, VfioError> {
     let mut mappings = Vec::with_capacity(areas.len());
@@ -1209,7 +1258,7 @@ fn vfio_create_bar_mappings_from_areas(
         // `areas` length is bound by `u32`. See `vfio_calculate_bar_areas` comment.
         #[allow(clippy::cast_possible_truncation)]
         let i = i as u32;
-        match vfio_map_bar_mapping(device, vm, area, first_area_slot + i) {
+        match vfio_map_bar_mapping(vm, area, first_area_slot + i) {
             Ok(mapping) => {
                 debug!(
                     "BAR area{} kvm gpa: [{:#x} ..{:#x}]",
@@ -1257,34 +1306,18 @@ fn vfio_unmap_bar_mapping(vm: &KvmVm, mapping: &VfioBarMapping) {
     }
 }
 
-/// This will open a VFIO device, attach its group both to the KVM VFIO device and to the VFIO
-/// container. It will setup MSIx irqs and BAR DMAs.
+/// Set up an opened device: read its config space, set up MSIx irqs and place and map its BARs.
 fn vfio_init_device(
-    container: &Arc<VfioContainer>,
+    device: Box<dyn VfioBackend>,
     vm: &Arc<KvmVm>,
     config: DevicePassthroughConfig,
     sbdf: PciSBDF,
 ) -> Result<VfioDevice, VfioError> {
-    let sysfs_path = format!(
-        "/sys/bus/pci/devices/{:04x}:{:02x}:{:02x}.{:x}",
-        config.sbdf.segment(),
-        config.sbdf.bus(),
-        config.sbdf.device(),
-        config.sbdf.function()
-    );
-    debug!("Opening device at path: {}", sysfs_path);
-
-    let device = InternalVfioDevice::new(
-        Path::new(&sysfs_path),
-        container.clone() as Arc<dyn vfio_ioctls::VfioOps>,
-    )?;
-    vfio_device_reset_command_reg(&device);
+    vfio_device_reset_command_reg(device.as_ref());
     device.reset();
 
-    let Some(msix_irq_info) = device.get_irq_info(VFIO_PCI_MSIX_IRQ_INDEX) else {
-        return Err(VfioError::NoMsixIrq);
-    };
-    if msix_irq_info.count == 0 {
+    let msix_irq_count = device.msix_irq_count();
+    if msix_irq_count == 0 {
         return Err(VfioError::NoMsixIrq);
     }
 
@@ -1300,7 +1333,7 @@ fn vfio_init_device(
     // SAFETY: maximum msix table size is 1 << 11 = 2048 (it has 10 bits in the control register
     // and encoded as N - 1). This fits into u16 without issues.
     #[allow(clippy::cast_possible_truncation)]
-    let msix_num = msix_irq_info.count as u16;
+    let msix_num = msix_irq_count as u16;
     let msix_vectors =
         KvmVm::create_msix_group(vm.clone(), msix_num).map_err(VfioError::MsixConfig)?;
     let msix_config = MsixConfig::new(Arc::new(msix_vectors), sbdf);
@@ -1315,19 +1348,25 @@ fn vfio_init_device(
         .iter()
         .map(|v| &v.event_fd)
         .collect();
-    device.enable_msix(fds)?;
+    device.enable_msix(&fds)?;
 
     // There is no direct access to `regions` in `VfioDevice`, so need to work around this
     let bar_infos: [VfioBarInfo; NUM_BAR_REGS as usize] = std::array::from_fn(|i| {
         let bar_offset = PCI_CONFIG_BAR_OFFSET as usize / std::mem::size_of::<u32>() + i;
         let bar_value = config_space[bar_offset];
         #[allow(clippy::cast_possible_truncation)]
+        let desc = device.region_desc(i as u32);
+        let (mmap_fd, offset, flags) = match desc.mmap {
+            Some((fd, offset)) => (fd, offset, desc.flags),
+            None => (-1, 0, desc.flags & !VFIO_REGION_INFO_FLAG_MMAP),
+        };
         VfioBarInfo {
             bar_value,
-            flags: device.get_region_flags(i as u32),
-            size: device.get_region_size(i as u32),
-            offset: device.get_region_offset(i as u32),
-            caps: device.get_region_caps(i as u32),
+            flags,
+            size: desc.size,
+            mmap_fd,
+            offset,
+            caps: desc.caps,
         }
     });
 
@@ -1351,8 +1390,7 @@ fn vfio_init_device(
         return Err(VfioError::KvmSlot);
     };
 
-    let bar_mappings =
-        vfio_create_bar_mappings_from_areas(vm.as_ref(), &areas, &device, first_area_slot)?;
+    let bar_mappings = vfio_create_bar_mappings_from_areas(vm.as_ref(), &areas, first_area_slot)?;
 
     let msix_state = VfioMsixState {
         register: msix_register,
@@ -1432,6 +1470,7 @@ pub fn vfio_create_kvm_vfio_device_and_vfio_container(
 #[cfg(test)]
 mod tests {
     use std::fs::OpenOptions;
+    use std::os::fd::AsRawFd;
     use std::sync::Mutex;
 
     use super::*;
@@ -1443,6 +1482,7 @@ mod tests {
             bar_value,
             flags: 0,
             size,
+            mmap_fd: -1,
             offset: 0,
             caps: Vec::new(),
         }
@@ -2529,17 +2569,20 @@ mod tests {
         ]);
         let msix_cap = MsixCap::new(0, 1, u32::try_from(page).unwrap(), 0, 0);
         let bars = VfioBars::new(vm.clone(), &bar_infos).unwrap();
-        let (areas, emulated_areas) =
+        let (mut areas, emulated_areas) =
             vfio_calculate_bar_areas(&bars.vmm_bars, &bar_infos, &msix_cap).unwrap();
         let zero = OpenOptions::new()
             .read(true)
             .write(true)
             .open("/dev/zero")
             .unwrap();
+        for area in areas.iter_mut() {
+            area.fd = zero.as_raw_fd();
+        }
         let slot = vm
             .next_kvm_slot(u32::try_from(areas.len()).unwrap())
             .unwrap();
-        let bar_mappings = vfio_create_bar_mappings_from_areas(&vm, &areas, &zero, slot).unwrap();
+        let bar_mappings = vfio_create_bar_mappings_from_areas(&vm, &areas, slot).unwrap();
         let bus_device = Arc::new(Mutex::new(DummyBusDevice));
         for area in emulated_areas.iter() {
             vm.common

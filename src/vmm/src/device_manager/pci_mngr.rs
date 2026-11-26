@@ -42,7 +42,9 @@ use crate::vfio::{
     VfioContainer, VfioDevice, VfioError, vfio_create_kvm_vfio_device_and_vfio_container,
     vfio_dma_map_guest_memory,
 };
-use crate::vmm_config::device_passthrough::DevicePassthroughConfig;
+use crate::vmm_config::device_passthrough::{
+    DevicePassthroughConfig, DevicePassthroughConfigError, PassthroughBackend,
+};
 use crate::vmm_config::machine_config::MAX_PCIE_HOTPLUG_PORTS;
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
 use crate::vstate::bus::BusError;
@@ -114,10 +116,10 @@ pub enum PciManagerError {
     InconsistentRootPort(usize, PciSBDF, u8),
     /// VFIO error: {0}
     Vfio(#[from] VfioError),
+    /// Device passthrough config error: {0}
+    PassthroughConfig(#[from] DevicePassthroughConfigError),
     /// Trying to add a device with duplicate id: {0}
     DeviceIdDuplicate(String),
-    /// Trying to add a device with duplicate SBDF: {0}
-    DeviceSBDFDuplicate(PciSBDF),
     /// Device with id: {0} not found
     DeviceNotFound(String),
     /// Device '{0}' is not removable because it's not plugged to a PCIe root port
@@ -370,29 +372,45 @@ impl PciDevices {
         config: DevicePassthroughConfig,
         placement: PciPlacement,
     ) -> Result<PciSBDF, PciManagerError> {
+        let backend = config.backend()?;
         for device in self.vfio_devices.iter() {
             let device = device.lock().unwrap();
             if device.config.id == config.id {
                 return Err(PciManagerError::DeviceIdDuplicate(config.id));
             }
-            if device.config.sbdf == config.sbdf {
-                return Err(PciManagerError::DeviceSBDFDuplicate(config.sbdf));
-            }
+            config.check_conflict(&device.config)?;
         }
 
         let pci_device_bdf = self.next_sbdf(placement)?;
-        debug!("VFIO: Allocating BDF: {pci_device_bdf:?} for device");
+        debug!("VFIO: Allocating BDF: {pci_device_bdf:?} for device {backend}");
 
-        if self.vfio_container.is_none() {
-            self.vfio_container =
-                Some(vfio_create_kvm_vfio_device_and_vfio_container(vm.as_ref())?);
-        }
-        let container = self.vfio_container.as_ref().unwrap();
+        let device = match backend {
+            PassthroughBackend::Kernel(host_sbdf) => {
+                // The container's IOMMU mappings are shared by all host devices. The kernel
+                // drops them when the last group leaves the container, so map guest memory
+                // again whenever the first host device is attached.
+                let first_kernel_device = !self
+                    .vfio_devices
+                    .iter()
+                    .any(|device| device.lock().expect("Poisoned lock").is_kernel());
+                if self.vfio_container.is_none() {
+                    self.vfio_container =
+                        Some(vfio_create_kvm_vfio_device_and_vfio_container(vm.as_ref())?);
+                }
+                let container = self.vfio_container.as_ref().unwrap();
 
-        let device = VfioDevice::new(container, vm, config, pci_device_bdf)?;
-        if self.vfio_devices.is_empty() {
-            vfio_dma_map_guest_memory(container, vm.guest_memory())?;
-        }
+                let device =
+                    VfioDevice::new(container, vm, config.clone(), host_sbdf, pci_device_bdf)?;
+                if first_kernel_device {
+                    vfio_dma_map_guest_memory(container, vm.guest_memory())?;
+                }
+                device
+            }
+            // A vfio-user server is sent guest memory when the device is set up.
+            PassthroughBackend::User(socket) => {
+                VfioDevice::new_user(socket, vm, config.clone(), pci_device_bdf)?
+            }
+        };
 
         // Obtain this to avoid needing to lock device mutex below
         let emulated_areas = device.emulated_areas.clone();
@@ -503,7 +521,11 @@ impl PciDevices {
             let locked_device = device.lock().expect("Poisoned lock");
             info!(
                 "Completing hot-unplug of passthrough device {}({})",
-                locked_device.config.id, locked_device.config.sbdf
+                locked_device.config.id,
+                locked_device
+                    .config
+                    .backend()
+                    .map_or_else(|_| "?".to_string(), |b| b.to_string())
             );
         }
 

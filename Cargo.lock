@@ -93,6 +93,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arc-swap"
+version = "1.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -541,6 +550,17 @@ name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
+name = "enumn"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f9ed6b3789237c8a0c1c505af1c7eb2c560df6186f01b098c3a1064ea532f38"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "env_filter"
@@ -1675,6 +1695,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "188dac3057a0cbc94470085204c84b82ff7ec5dac629a514323cd133d1f9abe0"
 
 [[package]]
+name = "vfio-bindings"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01ac6d51577178c2d364280bba14d43efaa948ff5557182c0fa0757207642af2"
+dependencies = [
+ "vmm-sys-util",
+]
+
+[[package]]
 name = "vfio-ioctls"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1686,7 +1715,35 @@ dependencies = [
  "libc",
  "log",
  "thiserror 2.0.21",
- "vfio-bindings",
+ "vfio-bindings 0.6.2",
+ "vm-memory",
+ "vmm-sys-util",
+]
+
+[[package]]
+name = "vfio-user-rng"
+version = "1.19.0-dev"
+dependencies = [
+ "libc",
+ "vfio-bindings 0.7.0",
+ "vfio_user",
+]
+
+[[package]]
+name = "vfio_user"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5f9129c7d9f69f291593c7eb31831e02e65f2e824cf00376d310d30ac894d69"
+dependencies = [
+ "bitflags 2.13.2",
+ "enumn",
+ "libc",
+ "log",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "thiserror 2.0.21",
+ "vfio-bindings 0.7.0",
  "vm-memory",
  "vmm-sys-util",
 ]
@@ -1727,6 +1784,7 @@ version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b55e753c7725603745cb32b2287ef7ef3da05c03c7702cda3fa8abe25ae0465"
 dependencies = [
+ "arc-swap",
  "libc",
  "thiserror 2.0.21",
  "winapi",
@@ -1776,8 +1834,10 @@ dependencies = [
  "thiserror 2.0.21",
  "userfaultfd",
  "utils",
- "vfio-bindings",
+ "vfio-bindings 0.6.2",
+ "vfio-bindings 0.7.0",
  "vfio-ioctls",
+ "vfio_user",
  "vhost",
  "vm-allocator",
  "vm-fdt",

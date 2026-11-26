@@ -1,0 +1,21 @@
+[package]
+name = "vfio-user-rng"
+version = "1.19.0-dev"
+authors = ["Amazon Firecracker team <firecracker-devel@amazon.com>"]
+edition = "2024"
+license = "Apache-2.0"
+description = "A virtio-rng PCI device served over vfio-user, for testing Firecracker's vfio-user client"
+publish = false
+
+[[bin]]
+name = "vfio-user-rng"
+bench = false
+
+[dependencies]
+libc = "0.2.186"
+# Must be the version vfio_user is built against: the server API takes its types.
+vfio-bindings = "=0.7.0"
+vfio_user = "0.1.8"
+
+[lints]
+workspace = true

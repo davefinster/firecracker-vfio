@@ -1787,6 +1787,18 @@
                 "comment": "Used by vhost-user frontend to communicate with the backend"
             },
             {
+                "syscall": "recvfrom",
+                "comment": "Used by the vfio-user client to read replies from the device server"
+            },
+            {
+                "syscall": "sendto",
+                "comment": "Used by the vfio-user client to send requests to the device server"
+            },
+            {
+                "syscall": "writev",
+                "comment": "Used by the vfio-user client to send region writes to the device server"
+            },
+            {
                 "syscall": "restart_syscall",
                 "comment": "automatically issued by the kernel when specific timing-related syscalls (e.g. nanosleep) get interrupted by SIGSTOP"
             },

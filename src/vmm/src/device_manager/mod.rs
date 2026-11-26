@@ -1417,7 +1417,8 @@ pub(crate) mod tests {
     fn test_hotplug_passthrough_rejected() {
         let cfg = DevicePassthroughConfig {
             id: "dev0".to_string(),
-            sbdf: PciSBDF::new(0, 1, 0, 0),
+            sbdf: Some(PciSBDF::new(0, 1, 0, 0)),
+            socket: None,
         };
 
         let mut vmm = default_vmm();

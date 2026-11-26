@@ -1666,9 +1666,12 @@ definitions:
 
   DevicePassthrough:
     type: object
+    description:
+      A PCI device passed through to the guest. Exactly one of sbdf (a host PCI
+      device bound to vfio-pci) and socket (a device emulated by another process
+      and served over vfio-user) must be set.
     required:
       - id
-      - sbdf
     properties:
       id:
         type: string
@@ -1679,6 +1682,12 @@ definitions:
         description:
           Host PCI device identifier. Accepted formats - full SBDF ("0000:01:02.3") or
           short BDF ("01:02.3").
+      socket:
+        type: string
+        description:
+          Path to the UNIX socket of a vfio-user server. The server is sent guest
+          memory as file descriptors, so guest memory has to be shareable; it is
+          when a vfio-user device is configured before boot.
 
   Error:
     type: object

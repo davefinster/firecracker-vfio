@@ -51,6 +51,7 @@ userfaultfd = "0.9.0"
 utils = { path = "../utils" }
 vfio-bindings = "0.6.2"
 vfio-ioctls = { version = "0.8.0", default-features = false, features = ["kvm"] }
+vfio_user = "0.1.8"
 vhost = { version = "0.17.0", features = ["vhost-user-frontend"] }
 vm-allocator = { version = "0.1.4", features = ["serde"] }
 vm-memory = { version = "0.18.0", features = [
@@ -70,6 +71,8 @@ device_tree = "1.1.0"
 itertools = "0.15.0"
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 utils = { path = "../utils", features = ["test-utils"] }
+# The vfio-user server API takes the vfio-bindings types vfio_user is built with.
+vfio-bindings-user = { package = "vfio-bindings", version = "=0.7.0" }
 
 [[bench]]
 name = "cpu_templates"
