@@ -7,16 +7,18 @@
 #
 # MODES selects which run (default: all three).
 set -u
-cd /demo
+# Where vmlinux and initramfs.cpio.gz are, and where sockets and logs go.
+DEMO_DIR=${DEMO_DIR:-/demo}
+WORK=${WORK:-/tmp}
 MODES=${MODES:-boot hotplug noshare}
-API=/tmp/fc.sock
-LOG=/tmp/fc.log
+API=$WORK/fc.sock
+LOG=$WORK/fc.log
 failed=0
 
 start_rng() { # name
-    rm -f "/tmp/$1.sock"
-    vfio-user-rng --socket "/tmp/$1.sock" ${VERBOSE:+--verbose} 2>&1 | sed -u "s/^/[$1] /" &
-    for _ in $(seq 50); do [ -S "/tmp/$1.sock" ] && return 0; sleep 0.1; done
+    rm -f "$WORK/$1.sock"
+    vfio-user-rng --socket "$WORK/$1.sock" ${VERBOSE:+--verbose} 2>&1 | sed -u "s/^/[$1] /" &
+    for _ in $(seq 50); do [ -S "$WORK/$1.sock" ] && return 0; sleep 0.1; done
     echo "server $1 did not start"; return 1
 }
 
@@ -33,18 +35,18 @@ wait_log() { # pattern timeout_s
 }
 
 api() { # method path [body]
-    code=$(curl -sS --unix-socket "$API" -o /tmp/api.out -w '%{http_code}' -X "$1" \
+    code=$(curl -sS --unix-socket "$API" -o "$WORK/api.out" -w '%{http_code}' -X "$1" \
         "http://localhost$2" -H 'Content-Type: application/json' ${3:+-d "$3"})
-    echo "=== host: $1 $2 ${3:-} -> $code $(cat /tmp/api.out)"
+    echo "=== host: $1 $2 ${3:-} -> $code $(cat "$WORK/api.out")"
     [ "$code" -lt 300 ]
 }
 
 vm_config() { # mode devices_json hotplug_ports
-    cat > /tmp/vm.json <<JSON
+    cat > "$WORK/vm.json" <<JSON
 {
   "boot-source": {
-    "kernel_image_path": "/demo/vmlinux",
-    "initrd_path": "/demo/initramfs.cpio.gz",
+    "kernel_image_path": "$DEMO_DIR/vmlinux",
+    "initrd_path": "$DEMO_DIR/initramfs.cpio.gz",
     "boot_args": "console=ttyS0 reboot=k panic=1 rdinit=/init demo=$1"
   },
   "drives": [],
@@ -57,7 +59,7 @@ JSON
 start_fc() {
     rm -f "$API" "$LOG"
     : > "$LOG"
-    firecracker --api-sock "$API" --enable-pci --config-file /tmp/vm.json \
+    firecracker --api-sock "$API" --enable-pci --config-file "$WORK/vm.json" \
         --level "${FC_LOG_LEVEL:-Info}" --show-level --show-log-origin >> "$LOG" 2>&1 &
     FC=$!
     # Follows the log until firecracker exits, then prints the rest.
@@ -88,20 +90,20 @@ for mode in $MODES; do
     case "$mode" in
     boot)
         start_rng rng0 || ok=1
-        vm_config boot '[ { "id": "rng0", "socket": "/tmp/rng0.sock" } ]' 0
+        vm_config boot "[ { \"id\": \"rng0\", \"socket\": \"$WORK/rng0.sock\" } ]" 0
         start_fc
         wait_log 'guest: done' 30 || ok=1
-        grep -q 'current: *virtio_rng.0' "$LOG" || ok=1
+        grep -q 'reading 64 bytes from virtio_rng.0' "$LOG" || ok=1
         grep -q 'virtio0-input' "$LOG" || ok=1
         finish_fc || ok=1
         ;;
     hotplug)
         start_rng rng0 || ok=1
         start_rng rng1 || ok=1
-        vm_config hotplug '[ { "id": "rng0", "socket": "/tmp/rng0.sock" } ]' 1
+        vm_config hotplug "[ { \"id\": \"rng0\", \"socket\": \"$WORK/rng0.sock\" } ]" 1
         start_fc
         wait_log READY-FOR-HOTPLUG 30 || ok=1
-        api PUT /device-passthrough/rng1 '{ "id": "rng1", "socket": "/tmp/rng1.sock" }' || ok=1
+        api PUT /device-passthrough/rng1 "{ \"id\": \"rng1\", \"socket\": \"$WORK/rng1.sock\" }" || ok=1
         wait_log 'HOTPLUG-OK\|HOTPLUG-TIMEOUT' 30
         grep -q HOTPLUG-OK "$LOG" || ok=1
         api DELETE /device-passthrough/rng1 || ok=1
@@ -114,10 +116,10 @@ for mode in $MODES; do
         vm_config noshare '[]' 1
         start_fc
         wait_log READY-FOR-HOTPLUG 30 || ok=1
-        if api PUT /device-passthrough/rng1 '{ "id": "rng1", "socket": "/tmp/rng1.sock" }'; then
+        if api PUT /device-passthrough/rng1 "{ \"id\": \"rng1\", \"socket\": \"$WORK/rng1.sock\" }"; then
             ok=1
         fi
-        grep -q 'map shared' /tmp/api.out || ok=1
+        grep -q 'map shared' "$WORK/api.out" || ok=1
         finish_fc || ok=1
         ;;
     esac
