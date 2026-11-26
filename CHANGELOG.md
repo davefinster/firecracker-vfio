@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Added vfio-user devices: a passthrough device can be a PCI device emulated by
+  another process and served over a vfio-user socket, by setting `socket`
+  instead of `sbdf` in `PUT /device-passthrough/{id}`. Guest memory is backed by
+  a shared memfd when one is configured before boot. vCPU threads may now call
+  `sendto`, `recvfrom` and `writev`. See [vfio-user devices](docs/vfio-user.md).
+
 ## [1.19.0]
 
 ### Added

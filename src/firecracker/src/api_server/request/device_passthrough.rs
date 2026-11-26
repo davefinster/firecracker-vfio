@@ -31,6 +31,12 @@ pub(crate) fn parse_put_device_passthrough(
             StatusCode::BadRequest,
             "The id from the path does not match the id from the body!".to_string(),
         ))
+    } else if let Err(err) = device_cfg.backend() {
+        METRICS.put_api_requests.device_passthrough_fails.inc();
+        Err(RequestError::Generic(
+            StatusCode::BadRequest,
+            err.to_string(),
+        ))
     } else {
         Ok(ParsedRequest::new_sync(VmmAction::InsertPassthroughDevice(
             device_cfg,
@@ -76,7 +82,31 @@ mod tests {
 
         let expected_config = DevicePassthroughConfig {
             id: "dev0".to_string(),
-            sbdf: PciSBDF::new(0x0, 0x0, 0x1f, 0x0),
+            sbdf: Some(PciSBDF::new(0x0, 0x0, 0x1f, 0x0)),
+            socket: None,
+        };
+        assert_eq!(r, VmmAction::InsertPassthroughDevice(expected_config));
+
+        // Both a host device and a vfio-user socket
+        let body = r#"{
+            "id": "dev0",
+            "sbdf": "0000:00:1f.0",
+            "socket": "/run/dev0.sock"
+        }"#;
+        parse_put_device_passthrough(&Body::new(body), Some("dev0")).unwrap_err();
+
+        // Valid vfio-user request
+        let body = r#"{
+            "id": "dev0",
+            "socket": "/run/dev0.sock"
+        }"#;
+        let r = vmm_action_from_request(
+            parse_put_device_passthrough(&Body::new(body), Some("dev0")).unwrap(),
+        );
+        let expected_config = DevicePassthroughConfig {
+            id: "dev0".to_string(),
+            sbdf: None,
+            socket: Some("/run/dev0.sock".into()),
         };
         assert_eq!(r, VmmAction::InsertPassthroughDevice(expected_config));
     }
