@@ -75,9 +75,15 @@ a test of every part of the client: config space, BAR accesses, MSI-X and DMA.
 vfio-user-rng --socket /run/rng0.sock --verbose
 ```
 
-[`tools/vfio-user-demo`](../tools/vfio-user-demo) builds an x86_64 image with
-Firecracker, the server, a CI guest kernel and a busybox initramfs whose init
-reports what the guest sees, and runs it on any host with `/dev/kvm`.
+[`tools/vfio-user-demo`](../tools/vfio-user-demo) builds Firecracker, the
+server, a CI guest kernel and a busybox initramfs whose init reports what the
+guest sees, for x86_64 or aarch64, as an image or as plain files. `run.sh` then
+runs three scenarios on any host with `/dev/kvm`: a device attached at boot, a
+second one hot-plugged and hot-unplugged through the API, and a hot-plug
+refused because guest memory is not shareable. All three pass on x86_64 (bare
+metal) and on aarch64 (nested, under Apple's hypervisor). With every BAR access
+trapping, reading `/dev/hwrng` costs one round trip to the server per 64 byte
+buffer: about 20 µs on bare metal and about 110 µs nested.
 
 ## Limitations
 

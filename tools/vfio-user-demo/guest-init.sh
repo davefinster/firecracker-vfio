@@ -30,6 +30,13 @@ wait_for_rngs() {
     [ "$(rng_count)" -eq "$1" ]
 }
 
+# use_rng NAME: make NAME the hwrng /dev/hwrng reads from. Another source (an aarch64 guest's
+# smccc_trng, say) may be preferred by default.
+use_rng() {
+    echo "$1" > /sys/class/misc/hw_random/rng_current
+    echo "reading 64 bytes from $(cat /sys/class/misc/hw_random/rng_current)"
+}
+
 hwrng() {
     echo "available: $(cat /sys/class/misc/hw_random/rng_available 2>/dev/null)"
     echo "current:   $(cat /sys/class/misc/hw_random/rng_current 2>/dev/null)"
@@ -42,6 +49,7 @@ echo "=== guest: hw_random ==="
 hwrng
 
 if [ "$mode" = boot ]; then
+    use_rng virtio_rng.0
     echo "=== guest: 64 bytes from /dev/hwrng ==="
     dd if=/dev/hwrng bs=64 count=1 2>/dev/null | hexdump -C
     echo "=== guest: 1 MiB from /dev/hwrng ==="
@@ -60,9 +68,7 @@ if [ "$mode" = hotplug ]; then
         echo "=== guest: after hot-plug ==="
         pci_devices
         hwrng
-        new=$(cat /sys/class/misc/hw_random/rng_available | tr ' ' '\n' | grep -v '^virtio_rng.0$' | grep . | head -1)
-        echo "$new" > /sys/class/misc/hw_random/rng_current
-        echo "reading 64 bytes from $(cat /sys/class/misc/hw_random/rng_current)"
+        use_rng virtio_rng.1
         dd if=/dev/hwrng bs=64 count=1 2>/dev/null | hexdump -C
         grep -i -E 'virtio' /proc/interrupts
         echo "=== guest: HOTPLUG-OK ==="
