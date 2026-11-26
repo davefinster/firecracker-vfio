@@ -1,0 +1,96 @@
+# vfio-user devices
+
+> [!WARNING]
+>
+> Experimental, and not part of upstream Firecracker. It is built on device
+> passthrough, which upstream marks Developer Preview.
+
+[vfio-user](https://github.com/nutanix/libvfio-user/blob/master/docs/vfio-user.rst)
+is the VFIO device API carried over a UNIX socket. It lets a PCI device be
+emulated by another process, the *server*, and attached to a microVM the way a
+host device bound to `vfio-pci` is. Firecracker is the *client*:
+
+- it reads the device's config space and BARs over the socket, and owns the
+  parts of the device a VMM has to own: the BAR registers (so the guest can
+  place BARs), the MSI-X table, and the capabilities it masks;
+- it sends the server file descriptors for all of guest memory, so the server
+  can DMA to and from it at guest physical addresses;
+- it sends the server one eventfd per MSI-X vector. Writing one injects that
+  interrupt into the guest through a KVM irqfd, without going through
+  Firecracker;
+- BAR regions the server shares as file descriptors are mapped straight into
+  the guest. Accesses anywhere else in a BAR trap, and the vCPU sends them to
+  the server and waits for its reply.
+
+## Attaching a device
+
+A vfio-user device is a passthrough device with a `socket` instead of an
+`sbdf`:
+
+```console
+curl --unix-socket /tmp/firecracker.socket -i \
+    -X PUT 'http://localhost/device-passthrough/rng0' \
+    -H 'Content-Type: application/json' \
+    -d '{"id": "rng0", "socket": "/run/rng0.sock"}'
+```
+
+or, in a config file:
+
+```json
+"device-passthrough": [{ "id": "rng0", "socket": "/run/rng0.sock" }]
+```
+
+Exactly one of `sbdf` and `socket` must be set. PCI must be enabled
+(`--enable-pci`), and the server must be listening when the device is attached:
+Firecracker connects at boot for devices configured before boot, and at the
+`PUT` for devices hot-plugged after boot.
+
+Before boot, a vfio-user device makes Firecracker back guest memory with a
+memfd mapped shared, as a vhost-user block device does, so that it can be sent
+to the server. Hot-plugging a vfio-user device therefore needs a microVM that
+was booted with one (or with a vhost-user block device). Otherwise the `PUT`
+fails with "A vfio-user device needs guest memory that it can map shared".
+Hot-plug and hot-unplug otherwise work as they do for host devices: a free PCIe
+root port (`pcie_hotplug_ports`), and `DELETE /device-passthrough/{id}`.
+
+## What a server must provide
+
+- `VFIO_DEVICE_FLAGS_PCI`, a config space region (index 7), and the BAR regions
+  (indexes 0-5). A config space of 256 bytes is fine: Firecracker reads the rest
+  of the 4K as zeroes, so the device has no extended capabilities.
+- An MSI-X capability, and an MSI-X interrupt index (2) with as many interrupts
+  as the capability's table has entries. INTx and MSI are not supported, for
+  vfio-user devices as for host devices.
+- Memory BARs only. I/O BARs and the expansion ROM are not supported.
+
+## The example server
+
+[`src/vfio-user-rng`](../src/vfio-user-rng) is a virtio-rng PCI device
+(virtio 1.x, modern only) served over vfio-user. The guest's ordinary
+`virtio_pci` and `virtio_rng` drivers bind to it, and `/dev/hwrng` returns bytes
+the server writes into guest memory. All of its registers trap, which makes it
+a test of every part of the client: config space, BAR accesses, MSI-X and DMA.
+
+```console
+vfio-user-rng --socket /run/rng0.sock --verbose
+```
+
+[`tools/vfio-user-demo`](../tools/vfio-user-demo) builds an x86_64 image with
+Firecracker, the server, a CI guest kernel and a busybox initramfs whose init
+reports what the guest sees, and runs it on any host with `/dev/kvm`.
+
+## Limitations
+
+- **Snapshots** are refused with a passthrough device, vfio-user ones included.
+- **Balloon, virtio-mem and virtio-pmem** are refused with a passthrough device:
+  the server's view of guest memory is fixed when the device is attached.
+- **Performance**: every trapped access is a round trip to the server on the
+  vCPU thread. A device that wants fast doorbells has to share the BAR pages
+  that do not need to trap, or be notified some other way.
+- **One request at a time**: the client serializes all accesses to a device.
+- **A server that dies** reads as all ones and ignores writes from then on, as
+  a device that has fallen off the bus does. The client relies on the server
+  replying to every request it sends; a server that replies to a region access
+  with an error leaves the vCPU waiting for data that never comes.
+- **Seccomp**: vCPU threads may additionally call `sendto`, `recvfrom` and
+  `writev`, to exchange messages with servers.

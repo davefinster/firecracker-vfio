@@ -1,0 +1,29 @@
+# Runs run.sh once on a node with /dev/kvm. /dev/kvm comes from KubeVirt's device plugin
+# (devices.kubevirt.io/kvm), so the pod needs no privileges.
+#
+#   kubectl create namespace vfio-user-demo
+#   kubectl -n vfio-user-demo apply -f tools/vfio-user-demo/pod.yaml
+#   kubectl -n vfio-user-demo logs -f vfio-user-demo
+#   kubectl delete namespace vfio-user-demo
+apiVersion: v1
+kind: Pod
+metadata:
+  name: vfio-user-demo
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    kubernetes.io/arch: amd64
+  containers:
+    - name: demo
+      image: localhost:32000/vfio-user-demo:dev
+      imagePullPolicy: Always
+      env:
+        - name: FC_LOG_LEVEL
+          value: Info
+      resources:
+        limits:
+          devices.kubevirt.io/kvm: "1"
+          memory: 1Gi
+        requests:
+          cpu: 500m
+          memory: 512Mi
