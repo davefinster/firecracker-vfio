@@ -89,9 +89,9 @@ pub enum VfioError {
     /// BAR{0} sparse mmap area at gpa {1:#x} size {2:#x} overlaps MSI-X at gpa {3:#x} size {4:#x}
     SparseMmapAreaOverlapsMsixTable(u8, u64, u64, u64, u64),
     /// Cannot connect to the vfio-user server at {0:?}: {1}
-    VfioUserConnect(PathBuf, vfio_user::Error),
+    VfioUserConnect(PathBuf, user::ClientError),
     /// vfio-user request failed: {0}
-    VfioUser(vfio_user::Error),
+    VfioUser(user::ClientError),
     /// A vfio-user device needs guest memory that it can map shared, for example a microVM booted with a vfio-user device
     GuestMemoryNotShareable,
 }

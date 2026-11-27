@@ -14,7 +14,8 @@ and this project adheres to
   another process and served over a vfio-user socket, by setting `socket`
   instead of `sbdf` in `PUT /device-passthrough/{id}`. Guest memory is backed by
   a shared memfd when one is configured before boot. vCPU threads may now call
-  `sendto`, `recvfrom` and `writev`. See [vfio-user devices](docs/vfio-user.md).
+  `sendto` and `recvfrom`, and the VMM thread `setsockopt` for socket timeouts.
+  See [vfio-user devices](docs/vfio-user.md).
 
 ## [1.19.0]
 
