@@ -94,9 +94,25 @@ buffer: about 20 µs on bare metal and about 110 µs nested.
   vCPU thread. A device that wants fast doorbells has to share the BAR pages
   that do not need to trap, or be notified some other way.
 - **One request at a time**: the client serializes all accesses to a device.
-- **A server that dies** reads as all ones and ignores writes from then on, as
-  a device that has fallen off the bus does. The client relies on the server
-  replying to every request it sends; a server that replies to a region access
-  with an error leaves the vCPU waiting for data that never comes.
-- **Seccomp**: vCPU threads may additionally call `sendto`, `recvfrom` and
-  `writev`, to exchange messages with servers.
+- **Server requests** such as `DMA_READ` are refused with `ENOTSUP`: the server
+  has file descriptors for all of guest memory and never needs them.
+
+## When the server misbehaves
+
+The client checks every reply against its request: message ID, command, and
+size, reading exactly as many bytes as the header announces. So:
+
+- **An error reply** fails only that access. A read returns all ones and a write
+  is dropped, as for an access nothing decodes. The device stays usable, and
+  the errors are logged (the first few, then every power of two).
+- **A server that dies**, sends something that is not a valid reply, or does
+  not answer within 5 seconds is treated as gone. Its device reads as all ones
+  and ignores writes from then on, as a device that has fallen off the bus
+  does. A vCPU waits at most those 5 seconds, once.
+
+## Seccomp
+
+vCPU threads may additionally call `sendto` and `recvfrom`, which are what a
+trapped BAR access costs: one message out, one reply in. The VMM thread may
+call `setsockopt` with `SOL_SOCKET` and `SO_RCVTIMEO` or `SO_SNDTIMEO` only, to
+set the timeouts when it connects to a server.

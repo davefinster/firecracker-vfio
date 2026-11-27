@@ -14,7 +14,8 @@ and this project adheres to
   another process and served over a vfio-user socket, by setting `socket`
   instead of `sbdf` in `PUT /device-passthrough/{id}`. Guest memory is backed by
   a shared memfd when one is configured before boot. vCPU threads may now call
-  `sendto`, `recvfrom` and `writev`. See [vfio-user devices](docs/vfio-user.md).
+  `sendto` and `recvfrom`, and the VMM thread `setsockopt` for socket timeouts.
+  See [vfio-user devices](docs/vfio-user.md).
 - [#6226](https://github.com/firecracker-microvm/firecracker/pull/6226),
   [#6227](https://github.com/firecracker-microvm/firecracker/pull/6227),
   [#6228](https://github.com/firecracker-microvm/firecracker/pull/6228),

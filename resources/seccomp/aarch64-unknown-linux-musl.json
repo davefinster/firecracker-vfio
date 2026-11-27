@@ -933,6 +933,46 @@
                 "comment": "Used by vhost-user frontend to communicate with the backend"
             },
             {
+                "syscall": "setsockopt",
+                "comment": "Used by the vfio-user client to time out requests to the device server",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1,
+                        "comment": "libc::SOL_SOCKET"
+                    },
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 20,
+                        "comment": "libc::SO_RCVTIMEO"
+                    }
+                ]
+            },
+            {
+                "syscall": "setsockopt",
+                "comment": "Used by the vfio-user client to time out requests to the device server",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1,
+                        "comment": "libc::SOL_SOCKET"
+                    },
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 21,
+                        "comment": "libc::SO_SNDTIMEO"
+                    }
+                ]
+            },
+            {
                 "syscall": "recvmsg",
                 "comment": "Used by vhost-user frontend to read response from the backend"
             },
@@ -1793,10 +1833,6 @@
             {
                 "syscall": "sendto",
                 "comment": "Used by the vfio-user client to send requests to the device server"
-            },
-            {
-                "syscall": "writev",
-                "comment": "Used by the vfio-user client to send region writes to the device server"
             },
             {
                 "syscall": "restart_syscall",
