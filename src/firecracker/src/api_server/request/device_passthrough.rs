@@ -83,7 +83,7 @@ mod tests {
         let expected_config = DevicePassthroughConfig {
             id: "dev0".to_string(),
             sbdf: Some(PciSBDF::new(0x0, 0x0, 0x1f, 0x0)),
-            socket: None,
+            ..Default::default()
         };
         assert_eq!(r, VmmAction::InsertPassthroughDevice(expected_config));
 
@@ -98,15 +98,17 @@ mod tests {
         // Valid vfio-user request
         let body = r#"{
             "id": "dev0",
-            "socket": "/run/dev0.sock"
+            "socket": "/run/dev0.sock",
+            "ioeventfds": false
         }"#;
         let r = vmm_action_from_request(
             parse_put_device_passthrough(&Body::new(body), Some("dev0")).unwrap(),
         );
         let expected_config = DevicePassthroughConfig {
             id: "dev0".to_string(),
-            sbdf: None,
             socket: Some("/run/dev0.sock".into()),
+            ioeventfds: Some(false),
+            ..Default::default()
         };
         assert_eq!(r, VmmAction::InsertPassthroughDevice(expected_config));
     }

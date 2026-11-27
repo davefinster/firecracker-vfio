@@ -1688,6 +1688,13 @@ definitions:
           Path to the UNIX socket of a vfio-user server. The server is sent guest
           memory as file descriptors, so guest memory has to be shareable; it is
           when a vfio-user device is configured before boot.
+      ioeventfds:
+        type: boolean
+        description:
+          For a vfio-user device, whether to ask the server for ioeventfds, so
+          that the guest's writes to its doorbells signal it through KVM instead
+          of trapping. Defaults to true. Servers that cannot answer
+          VFIO_USER_DEVICE_GET_REGION_IO_FDS need false.
 
   Error:
     type: object

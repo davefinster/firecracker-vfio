@@ -1418,7 +1418,7 @@ pub(crate) mod tests {
         let cfg = DevicePassthroughConfig {
             id: "dev0".to_string(),
             sbdf: Some(PciSBDF::new(0, 1, 0, 0)),
-            socket: None,
+            ..Default::default()
         };
 
         let mut vmm = default_vmm();

@@ -30,6 +30,20 @@ pub struct VfioRegionDesc {
     pub caps: Vec<VfioRegionInfoCap>,
 }
 
+/// An eventfd that KVM signals, instead of exiting to the VMM, when the guest writes to part of a
+/// BAR: a doorbell the device wants to hear about without a round trip.
+#[derive(Debug)]
+pub struct VfioIoEvent<'a> {
+    /// The BAR
+    pub bar: u8,
+    /// Offset of the part in the BAR
+    pub offset: u64,
+    /// Only writes of this value, as wide as the write, signal the eventfd.
+    pub datamatch: Option<(u64, u64)>,
+    /// The eventfd
+    pub fd: &'a EventFd,
+}
+
 /// Access to a passthrough device, whichever way it is reached.
 ///
 /// Accesses do not fail: like a device behind a PCI bus, a device which cannot be reached reads
@@ -52,6 +66,10 @@ pub trait VfioBackend: Send {
     /// Whether this is a host device bound to the kernel's `vfio-pci` driver, so that it DMAs
     /// through the VFIO container's IOMMU mappings.
     fn is_kernel(&self) -> bool;
+    /// eventfds to signal on guest writes to parts of BARs.
+    fn io_events(&self) -> Vec<VfioIoEvent<'_>> {
+        Vec::new()
+    }
 }
 
 impl VfioBackend for InternalVfioDevice {

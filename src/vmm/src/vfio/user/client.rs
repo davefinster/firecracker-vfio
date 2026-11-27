@@ -17,7 +17,7 @@
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::RawFd;
+use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -41,6 +41,20 @@ const MAX_REGION_INFO_SIZE: u32 = 64 << 10;
 const REGION_INFO_SIZE: u32 = 32;
 /// Most region capabilities the client walks before giving up on the list.
 const MAX_REGION_CAPS: usize = 64;
+/// Most ioeventfds the client takes for one region.
+const MAX_REGION_IO_FDS: usize = 64;
+/// Most file descriptors the client accepts with one reply.
+const MAX_REPLY_FDS: usize = MAX_REGION_IO_FDS;
+/// Size of `struct vfio_user_region_io_fds_request`, and of the reply without sub-regions.
+const REGION_IO_FDS_SIZE: usize = 16;
+/// Size of `struct vfio_user_sub_region_ioeventfd`.
+const SUB_REGION_IOEVENTFD_SIZE: usize = 48;
+/// `VFIO_USER_IO_FD_TYPE_IOEVENTFD`, and `..._IOEVENTFD_SHADOW`, which a client may treat as a
+/// plain ioeventfd.
+const IO_FD_TYPE_IOEVENTFD: u32 = 0;
+const IO_FD_TYPE_IOEVENTFD_SHADOW: u32 = 2;
+/// The ioeventfd only fires for writes of `datamatch` (`KVM_IOEVENTFD_FLAG_DATAMATCH`).
+const IO_FD_FLAG_DATAMATCH: u32 = 1 << 0;
 
 /// Message type in the low 4 bits of the header flags.
 const FLAGS_TYPE_MASK: u32 = 0xf;
@@ -64,6 +78,8 @@ pub enum Command {
     DeviceGetInfo = 4,
     /// One region, with its capabilities and file descriptor
     DeviceGetRegionInfo = 5,
+    /// eventfds the server wants signalled for writes to parts of a region
+    DeviceGetRegionIoFds = 6,
     /// One interrupt index
     DeviceGetIrqInfo = 7,
     /// Set up interrupt signalling
@@ -113,6 +129,20 @@ pub struct RegionInfo {
     /// The parts of the region which can be mapped: (offset, size) pairs. Empty when the whole
     /// region can.
     pub sparse_areas: Vec<(u64, u64)>,
+}
+
+/// An eventfd the server wants signalled when the guest writes to part of a region, instead of
+/// being sent the write.
+#[derive(Debug)]
+pub struct IoEventFd {
+    /// Offset of the part in the region
+    pub offset: u64,
+    /// Size of the part: the width of the writes it matches
+    pub size: u64,
+    /// The eventfd
+    pub fd: File,
+    /// Only writes of this value signal the eventfd
+    pub datamatch: Option<u64>,
 }
 
 /// Little-endian fields out of a message payload.
@@ -174,10 +204,10 @@ impl Payload {
     }
 }
 
-/// A reply: its payload, and the file descriptor that came with it.
+/// A reply: its payload, and the file descriptors that came with it.
 struct Reply {
     payload: Vec<u8>,
-    fd: Option<File>,
+    fds: Vec<File>,
 }
 
 /// A connection to a vfio-user server.
@@ -231,7 +261,7 @@ impl Client {
         command: Command,
         payload: &[u8],
         fds: &[RawFd],
-        expect_fd: bool,
+        expect_fds: bool,
     ) -> Result<Reply, ClientError> {
         let message_id = self.next_message_id;
         self.next_message_id = self.next_message_id.wrapping_add(1);
@@ -256,7 +286,7 @@ impl Client {
         }
 
         loop {
-            let (header, fd) = self.receive_header(expect_fd)?;
+            let (header, received) = self.receive_header(expect_fds)?;
             let mut fields = Fields::new(&header);
             let (id, reply_command, size, flags, error) = (
                 fields.u16()?,
@@ -293,32 +323,46 @@ impl Client {
                     i32::try_from(error).unwrap_or(i32::MAX),
                 ));
             }
-            return Ok(Reply { payload, fd });
+            return Ok(Reply {
+                payload,
+                fds: received,
+            });
         }
     }
 
-    /// Read the header of the next message, and the file descriptor sent with it if one is
-    /// expected. Without one, file descriptors are discarded by the kernel.
+    /// Read the header of the next message, and the file descriptors sent with it if some are
+    /// expected. Without, file descriptors are discarded by the kernel.
     fn receive_header(
         &mut self,
-        expect_fd: bool,
-    ) -> Result<([u8; HEADER_SIZE], Option<File>), ClientError> {
+        expect_fds: bool,
+    ) -> Result<([u8; HEADER_SIZE], Vec<File>), ClientError> {
         let mut header = [0u8; HEADER_SIZE];
-        let mut fd = None;
+        let mut files = Vec::new();
         let mut received = 0;
-        if expect_fd {
-            let (n, file) = self
-                .stream
-                .recv_with_fd(&mut header)
+        if expect_fds {
+            let mut fds = [-1 as RawFd; MAX_REPLY_FDS];
+            let mut iov = [libc::iovec {
+                iov_base: header.as_mut_ptr().cast(),
+                iov_len: header.len(),
+            }];
+            // SAFETY: the iovec points at `header`, which outlives the call, and `fds` has room
+            // for as many descriptors as its length says.
+            let (n, nfds) = unsafe { self.stream.recv_with_fds(&mut iov, &mut fds) }
                 .map_err(|err| ClientError::Io(err.into()))?;
+            // SAFETY: the kernel just installed these descriptors in this process, and nothing
+            // else owns them.
+            files.extend(
+                fds[..nfds]
+                    .iter()
+                    .map(|fd| unsafe { File::from_raw_fd(*fd) }),
+            );
             if n == 0 {
                 return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
             }
             received = n;
-            fd = file;
         }
         self.stream.read_exact(&mut header[received..])?;
-        Ok((header, fd))
+        Ok((header, files))
     }
 
     /// Answer a request from the server with an error.
@@ -414,7 +458,7 @@ impl Client {
                 .u64(0)
                 .0;
             let reply = self.request(Command::DeviceGetRegionInfo, &payload, &[], true)?;
-            fd = reply.fd.or(fd);
+            fd = reply.fds.into_iter().next().or(fd);
             let mut fields = Fields::new(&reply.payload);
             let (reply_argsz, flags, reply_index, cap_offset, size, offset) = (
                 fields.u32()?,
@@ -450,6 +494,70 @@ impl Client {
             });
         }
         Err(protocol("server keeps asking for a larger region info"))
+    }
+
+    /// The eventfds the server wants signalled for writes to parts of region `index`. A server
+    /// which does not implement the request has none.
+    pub fn region_io_fds(&mut self, index: u32) -> Result<Vec<IoEventFd>, ClientError> {
+        let argsz = REGION_IO_FDS_SIZE + MAX_REGION_IO_FDS * SUB_REGION_IOEVENTFD_SIZE;
+        let payload = Payload::default()
+            .u32(u32::try_from(argsz).unwrap())
+            .u32(0)
+            .u32(index)
+            .u32(0)
+            .0;
+        let reply = match self.request(Command::DeviceGetRegionIoFds, &payload, &[], true) {
+            Err(ClientError::Server(..)) => return Ok(Vec::new()),
+            reply => reply?,
+        };
+        let mut fields = Fields::new(&reply.payload);
+        let (_argsz, _flags, reply_index, count) =
+            (fields.u32()?, fields.u32()?, fields.u32()?, fields.u32()?);
+        if reply_index != index {
+            return Err(protocol(format!(
+                "io fds of region {reply_index}, not {index}"
+            )));
+        }
+        let count = usize::try_from(count).unwrap_or(usize::MAX);
+        if count > MAX_REGION_IO_FDS {
+            return Err(protocol(format!("{count} io fds for region {index}")));
+        }
+        let mut fds: Vec<Option<File>> = reply.fds.into_iter().map(Some).collect();
+        let mut io_fds = Vec::new();
+        for _ in 0..count {
+            let (offset, size, fd_index, kind, flags, _shadow_fd_index, _shadow_offset, datamatch) = (
+                fields.u64()?,
+                fields.u64()?,
+                fields.u32()?,
+                fields.u32()?,
+                fields.u32()?,
+                fields.u32()?,
+                fields.u64()?,
+                fields.u64()?,
+            );
+            if kind != IO_FD_TYPE_IOEVENTFD && kind != IO_FD_TYPE_IOEVENTFD_SHADOW {
+                warn!("vfio-user: ignoring io fd of type {kind} for region {index}");
+                continue;
+            }
+            // Several sub-regions may share one eventfd.
+            let fd = usize::try_from(fd_index)
+                .ok()
+                .and_then(|i| fds.get_mut(i))
+                .ok_or_else(|| protocol(format!("io fd index {fd_index} out of range")))?;
+            let fd = match fd {
+                Some(file) => file.try_clone()?,
+                None => return Err(protocol(format!("io fd index {fd_index} is gone"))),
+            };
+            io_fds.push(IoEventFd {
+                offset,
+                size,
+                fd,
+                datamatch: (flags & IO_FD_FLAG_DATAMATCH != 0).then_some(datamatch),
+            });
+        }
+        // The originals are closed here; the sub-regions hold their own copies.
+        fds.clear();
+        Ok(io_fds)
     }
 
     /// Number of interrupts at interrupt index `index`.
@@ -1025,5 +1133,86 @@ mod tests {
         // Points into the region info itself, or past the end.
         parse_sparse_areas(&liar, 8).unwrap_err();
         parse_sparse_areas(&liar, 4096).unwrap_err();
+    }
+
+    #[test]
+    fn test_region_io_fds() {
+        let (path, handle) = scripted(|s| {
+            handshake(s, "{}", PCI);
+            let m = read_message(s);
+            assert_eq!(m.command, Command::DeviceGetRegionIoFds as u16);
+            let mut f = Fields::new(&m.payload);
+            let argsz = f.u32().unwrap() as usize;
+            assert!(argsz >= REGION_IO_FDS_SIZE + 3 * SUB_REGION_IOEVENTFD_SIZE);
+            assert_eq!(
+                (f.u32().unwrap(), f.u32().unwrap(), f.u32().unwrap()),
+                (0, 0, 0)
+            );
+            let sub = |offset: u64, fd_index: u32, kind: u32, flags: u32, datamatch: u64| {
+                Payload::default()
+                    .u64(offset)
+                    .u64(2)
+                    .u32(fd_index)
+                    .u32(kind)
+                    .u32(flags)
+                    .u32(0)
+                    .u64(0)
+                    .u64(datamatch)
+                    .0
+            };
+            // Two doorbells sharing the first eventfd, one with a datamatch on the
+            // second, and one of a type the client does not know.
+            let mut payload = Payload::default()
+                .u32(u32::try_from(REGION_IO_FDS_SIZE + 4 * SUB_REGION_IOEVENTFD_SIZE).unwrap())
+                .u32(0)
+                .u32(0)
+                .u32(4)
+                .0;
+            payload.extend(sub(0x3000, 0, IO_FD_TYPE_IOEVENTFD, 0, 0));
+            payload.extend(sub(0x3004, 0, IO_FD_TYPE_IOEVENTFD_SHADOW, 0, 0));
+            payload.extend(sub(
+                0x3008,
+                1,
+                IO_FD_TYPE_IOEVENTFD,
+                IO_FD_FLAG_DATAMATCH,
+                7,
+            ));
+            payload.extend(sub(0x300c, 1, 1, 0, 0));
+            let (a, b) = (EventFd::new(0).unwrap(), EventFd::new(0).unwrap());
+            let answer = message(m.id, m.command, FLAGS_TYPE_REPLY, 0, &payload);
+            s.send_with_fds(&[answer.as_slice()], &[a.as_raw_fd(), b.as_raw_fd()])
+                .unwrap();
+            // Region 1: the server does not implement the request.
+            let m = read_message(s);
+            let e = message(m.id, m.command, FLAGS_TYPE_REPLY | FLAGS_ERROR, 95, &[]);
+            s.write_all(&e).unwrap();
+            // Region 2: an fd index past the fds sent.
+            let m = read_message(s);
+            let mut payload = Payload::default()
+                .u32(u32::try_from(REGION_IO_FDS_SIZE + SUB_REGION_IOEVENTFD_SIZE).unwrap())
+                .u32(0)
+                .u32(2)
+                .u32(1)
+                .0;
+            payload.extend(sub(0, 3, IO_FD_TYPE_IOEVENTFD, 0, 0));
+            reply(s, &m, &payload);
+        });
+        let mut client = Client::connect(&path, TIMEOUT).unwrap();
+        let io = client.region_io_fds(0).unwrap();
+        let got: Vec<_> = io.iter().map(|e| (e.offset, e.size, e.datamatch)).collect();
+        assert_eq!(
+            got,
+            vec![(0x3000, 2, None), (0x3004, 2, None), (0x3008, 2, Some(7))]
+        );
+        // The shared eventfd works through either copy.
+        (&io[1].fd).write_all(&1u64.to_le_bytes()).unwrap();
+        let mut count = [0u8; 8];
+        (&io[0].fd).read_exact(&mut count).unwrap();
+        assert_eq!(u64::from_le_bytes(count), 1);
+
+        assert!(client.region_io_fds(1).unwrap().is_empty());
+        let err = client.region_io_fds(2).unwrap_err();
+        assert!(matches!(err, ClientError::Protocol(_)), "{err}");
+        handle.join().unwrap();
     }
 }

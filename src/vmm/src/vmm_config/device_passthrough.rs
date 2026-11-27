@@ -60,6 +60,11 @@ pub struct DevicePassthroughConfig {
     /// process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<PathBuf>,
+    /// For a vfio-user device: whether to ask the server for ioeventfds, so that writes to its
+    /// doorbells signal it through KVM instead of trapping to Firecracker. On unless set to
+    /// false, which servers that cannot answer the request need.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ioeventfds: Option<bool>,
 }
 
 /// Where a passthrough device comes from.
@@ -151,15 +156,15 @@ mod tests {
         DevicePassthroughConfig {
             id: id.to_string(),
             sbdf: Some(sbdf),
-            socket: None,
+            ..Default::default()
         }
     }
 
     fn user(id: &str, socket: &str) -> DevicePassthroughConfig {
         DevicePassthroughConfig {
             id: id.to_string(),
-            sbdf: None,
             socket: Some(PathBuf::from(socket)),
+            ..Default::default()
         }
     }
 

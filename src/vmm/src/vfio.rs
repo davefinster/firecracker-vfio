@@ -14,6 +14,7 @@ use kvm_bindings::{
     KVM_MEM_READONLY, kvm_create_device, kvm_device_type_KVM_DEV_TYPE_VFIO,
     kvm_userspace_memory_region,
 };
+use kvm_ioctls::{IoEventAddress, NoDatamatch};
 pub use user::VfioUserDevice;
 use vfio_bindings::bindings::vfio::*;
 pub use vfio_ioctls::{
@@ -25,7 +26,7 @@ use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
 use vmm_sys_util::eventfd::EventFd;
 use zerocopy::IntoBytes;
 
-pub use self::backend::{VfioBackend, VfioRegionDesc};
+pub use self::backend::{VfioBackend, VfioIoEvent, VfioRegionDesc};
 
 use crate::arch::host_page_size;
 use crate::logger::{debug, error, warn};
@@ -192,6 +193,8 @@ pub struct VfioDevice {
     pub emulated_areas: VfioBarEmulatedAreas,
     msix_state: VfioMsixState,
     masks: Vec<VfioRegisterMask>,
+    /// Where each of the device's `io_events` is registered with KVM, if it is.
+    io_event_gpas: Vec<Option<u64>>,
     vm: Arc<KvmVm>,
 }
 
@@ -236,7 +239,7 @@ impl VfioDevice {
         config: DevicePassthroughConfig,
         sbdf: PciSBDF,
     ) -> Result<VfioDevice, VfioError> {
-        let device = VfioUserDevice::connect(socket)?;
+        let device = VfioUserDevice::connect(socket, config.ioeventfds.unwrap_or(true))?;
         // Before the guest can enable bus mastering, so the device can always reach it.
         device.dma_map_guest_memory(vm.guest_memory())?;
         vfio_init_device(Box::new(device), vm, config, sbdf)
@@ -245,6 +248,40 @@ impl VfioDevice {
     /// Whether this is a host device bound to `vfio-pci`, as opposed to a vfio-user device.
     pub fn is_kernel(&self) -> bool {
         self.device.is_kernel()
+    }
+
+    /// Register the device's ioeventfds with KVM where their BARs are now, moving the ones whose
+    /// BAR moved. Writes to them then signal the device without leaving KVM.
+    fn sync_io_events(&mut self) {
+        let events = self.device.io_events();
+        self.io_event_gpas.resize(events.len(), None);
+        for (event, registered) in events.iter().zip(self.io_event_gpas.iter_mut()) {
+            let bar = &self.bars.vmm_bars;
+            let wanted = (usize::from(event.bar) < NUM_BAR_REGS as usize
+                && bar.bars[usize::from(event.bar)].used())
+            .then(|| bar.get_bar_addr(event.bar) + event.offset);
+            if *registered == wanted {
+                continue;
+            }
+            if let Some(gpa) = registered.take()
+                && let Err(err) = vfio_assign_io_event(&self.vm, event, gpa, false)
+            {
+                error!(
+                    "[{}] ioeventfd at {gpa:#x} could not be removed: {err}",
+                    self.config.id
+                );
+            }
+            if let Some(gpa) = wanted {
+                match vfio_assign_io_event(&self.vm, event, gpa, true) {
+                    Ok(()) => *registered = Some(gpa),
+                    // The doorbell still works, as a trapped write sent to the device.
+                    Err(err) => warn!(
+                        "[{}] ioeventfd at {gpa:#x} could not be registered: {err}",
+                        self.config.id
+                    ),
+                }
+            }
+        }
     }
 
     fn maybe_relocate_all_bars(&mut self) {
@@ -496,6 +533,12 @@ impl PciDevice for VfioDevice {
             let config_offset = reg_idx as u64 * 4 + offset as u64;
             self.device
                 .region_write(VFIO_PCI_CONFIG_REGION_INDEX, data, config_offset);
+        }
+        // BARs may have moved.
+        if reg_idx == COMMAND_REG
+            || (BAR0_REG_IDX..BAR0_REG_IDX + u16::from(NUM_BAR_REGS)).contains(&reg_idx)
+        {
+            self.sync_io_events();
         }
         None
     }
@@ -1398,7 +1441,7 @@ fn vfio_init_device(
         config: msix_config,
     };
 
-    let vfio_device = VfioDevice {
+    let mut vfio_device = VfioDevice {
         config,
         sbdf,
         device,
@@ -1407,14 +1450,56 @@ fn vfio_init_device(
         emulated_areas,
         msix_state,
         masks,
+        io_event_gpas: Vec::new(),
         vm: vm.clone(),
     };
+    vfio_device.sync_io_events();
 
     Ok(vfio_device)
 }
 
+/// Register (`assign`) or unregister an ioeventfd with KVM at `gpa`.
+fn vfio_assign_io_event(
+    vm: &KvmVm,
+    event: &VfioIoEvent,
+    gpa: u64,
+    assign: bool,
+) -> Result<(), kvm_ioctls::Error> {
+    fn apply<T: Into<u64>>(
+        vm: &KvmVm,
+        fd: &EventFd,
+        addr: &IoEventAddress,
+        datamatch: T,
+        assign: bool,
+    ) -> Result<(), kvm_ioctls::Error> {
+        if assign {
+            vm.fd().register_ioevent(fd, addr, datamatch)
+        } else {
+            vm.fd().unregister_ioevent(fd, addr, datamatch)
+        }
+    }
+    let addr = IoEventAddress::Mmio(gpa);
+    // The width of the datamatch is the width of the writes that match. Without one, a write of
+    // any width matches.
+    #[allow(clippy::cast_possible_truncation)]
+    match event.datamatch {
+        None => apply(vm, event.fd, &addr, NoDatamatch, assign),
+        Some((value, 1)) => apply(vm, event.fd, &addr, value as u8, assign),
+        Some((value, 2)) => apply(vm, event.fd, &addr, value as u16, assign),
+        Some((value, 4)) => apply(vm, event.fd, &addr, value as u32, assign),
+        Some((value, _)) => apply(vm, event.fd, &addr, value, assign),
+    }
+}
+
 /// Performs device teardown.
 fn vfio_deinit_device(device: &VfioDevice) {
+    for (event, gpa) in device.device.io_events().iter().zip(&device.io_event_gpas) {
+        if let Some(gpa) = gpa
+            && let Err(err) = vfio_assign_io_event(&device.vm, event, *gpa, false)
+        {
+            error!("ioeventfd at {gpa:#x} could not be removed: {err}");
+        }
+    }
     device.device.reset();
 
     for mapping in device.bar_mappings.iter() {
@@ -2755,5 +2840,144 @@ mod tests {
         assert_bar_at(&s, 0, old_base, new_base, 2);
 
         assert_bars_dropped_cleanly(s);
+    }
+
+    /// A device with a 16K BAR0, one MSI-X vector and a doorbell ioeventfd at BAR0 + 0x3000.
+    struct IoEventBackend {
+        config: Mutex<[u8; 256]>,
+        doorbell: EventFd,
+    }
+
+    impl IoEventBackend {
+        fn new() -> Self {
+            let mut c = [0u8; 256];
+            c[0x06] = 0x10; // capability list
+            c[0x34] = 0x40;
+            // MSI-X: one vector, table at BAR0 + 0x2000, PBA at BAR0 + 0x2800.
+            c[0x40] = PciCapabilityId::MsiX as u8;
+            c[0x44..0x48].copy_from_slice(&0x2000u32.to_le_bytes());
+            c[0x48..0x4c].copy_from_slice(&0x2800u32.to_le_bytes());
+            IoEventBackend {
+                config: Mutex::new(c),
+                doorbell: EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+            }
+        }
+    }
+
+    impl VfioBackend for IoEventBackend {
+        fn region_read(&self, index: u32, data: &mut [u8], offset: u64) {
+            data.fill(0);
+            if index == VFIO_PCI_CONFIG_REGION_INDEX {
+                let c = self.config.lock().unwrap();
+                for (i, b) in data.iter_mut().enumerate() {
+                    *b = c.get(u64_to_usize(offset) + i).copied().unwrap_or(0);
+                }
+            }
+        }
+
+        fn region_write(&self, index: u32, data: &[u8], offset: u64) {
+            // Only the command register matters here.
+            if index == VFIO_PCI_CONFIG_REGION_INDEX && offset == 4 {
+                self.config.lock().unwrap()[4..4 + data.len().min(2)]
+                    .copy_from_slice(&data[..data.len().min(2)]);
+            }
+        }
+
+        fn region_size(&self, index: u32) -> u64 {
+            match index {
+                0 => 0x4000,
+                VFIO_PCI_CONFIG_REGION_INDEX => 256,
+                _ => 0,
+            }
+        }
+
+        fn region_desc(&self, index: u32) -> VfioRegionDesc {
+            VfioRegionDesc {
+                flags: VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE,
+                size: self.region_size(index),
+                mmap: None,
+                caps: Vec::new(),
+            }
+        }
+
+        fn msix_irq_count(&self) -> u32 {
+            1
+        }
+
+        fn enable_msix(&self, _fds: &[&EventFd]) -> Result<(), VfioError> {
+            Ok(())
+        }
+
+        fn reset(&self) {}
+
+        fn is_kernel(&self) -> bool {
+            false
+        }
+
+        fn io_events(&self) -> Vec<VfioIoEvent<'_>> {
+            vec![VfioIoEvent {
+                bar: 0,
+                offset: 0x3000,
+                datamatch: None,
+                fd: &self.doorbell,
+            }]
+        }
+    }
+
+    /// Whether KVM has `fd` registered as an ioeventfd at `gpa`: it refuses to register it
+    /// twice.
+    fn io_event_at(vm: &KvmVm, fd: &EventFd, gpa: u64) -> bool {
+        let addr = IoEventAddress::Mmio(gpa);
+        match vm.fd().register_ioevent(fd, &addr, NoDatamatch) {
+            Ok(()) => {
+                vm.fd().unregister_ioevent(fd, &addr, NoDatamatch).unwrap();
+                false
+            }
+            Err(err) => {
+                assert_eq!(err.errno(), libc::EEXIST, "{err}");
+                true
+            }
+        }
+    }
+
+    #[test]
+    fn test_vfio_io_events_follow_the_bar() {
+        let vm = Arc::new(setup_vm());
+        let backend = IoEventBackend::new();
+        let doorbell = backend.doorbell.try_clone().unwrap();
+        let mut device = vfio_init_device(
+            Box::new(backend),
+            &vm,
+            DevicePassthroughConfig::default(),
+            PciSBDF::new(0, 0, 1, 0),
+        )
+        .unwrap();
+
+        // On the MMIO bus, as the PCI manager puts it there.
+        let bus_device = Arc::new(Mutex::new(DummyBusDevice));
+        for area in device.emulated_areas.iter() {
+            vm.common
+                .mmio_bus
+                .insert(bus_device.clone(), area.gpa, area.size)
+                .unwrap();
+        }
+
+        // Registered where BAR0 was placed.
+        let old = device.bars.vmm_bars.get_bar_addr(0);
+        assert!(io_event_at(&vm, &doorbell, old + 0x3000));
+
+        // The guest enables memory decoding and moves BAR0 16 pages up.
+        let new = old + 16 * 0x4000;
+        let enable = u16::try_from(COMMAND_MEMORY_SPACE_ENABLE).unwrap();
+        device.write_config_register(COMMAND_REG, 0, &enable.to_le_bytes());
+        #[allow(clippy::cast_possible_truncation)]
+        device.write_config_register(BAR0_REG_IDX, 0, &(new as u32).to_le_bytes());
+        assert_eq!(device.bars.vmm_bars.get_bar_addr(0), new);
+        assert!(io_event_at(&vm, &doorbell, new + 0x3000));
+        assert!(!io_event_at(&vm, &doorbell, old + 0x3000));
+
+        // Gone with the device.
+        drop(device);
+        assert!(!io_event_at(&vm, &doorbell, new + 0x3000));
     }
 }

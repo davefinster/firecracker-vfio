@@ -6,6 +6,9 @@
 #   noshare  hot-plugging a vfio-user device into a microVM booted without one is refused
 #
 # MODES selects which run (default: all three).
+#
+# vfio-user-rng is built on the vfio_user crate's server, which cannot answer a request for
+# ioeventfds, so its devices are attached with "ioeventfds": false.
 set -u
 # Where vmlinux and initramfs.cpio.gz are, and where sockets and logs go.
 DEMO_DIR=${DEMO_DIR:-/demo}
@@ -90,7 +93,7 @@ for mode in $MODES; do
     case "$mode" in
     boot)
         start_rng rng0 || ok=1
-        vm_config boot "[ { \"id\": \"rng0\", \"socket\": \"$WORK/rng0.sock\" } ]" 0
+        vm_config boot "[ { \"id\": \"rng0\", \"socket\": \"$WORK/rng0.sock\", \"ioeventfds\": false } ]" 0
         start_fc
         wait_log 'guest: done' 30 || ok=1
         grep -q 'reading 64 bytes from virtio_rng.0' "$LOG" || ok=1
@@ -100,10 +103,10 @@ for mode in $MODES; do
     hotplug)
         start_rng rng0 || ok=1
         start_rng rng1 || ok=1
-        vm_config hotplug "[ { \"id\": \"rng0\", \"socket\": \"$WORK/rng0.sock\" } ]" 1
+        vm_config hotplug "[ { \"id\": \"rng0\", \"socket\": \"$WORK/rng0.sock\", \"ioeventfds\": false } ]" 1
         start_fc
         wait_log READY-FOR-HOTPLUG 30 || ok=1
-        api PUT /device-passthrough/rng1 "{ \"id\": \"rng1\", \"socket\": \"$WORK/rng1.sock\" }" || ok=1
+        api PUT /device-passthrough/rng1 "{ \"id\": \"rng1\", \"socket\": \"$WORK/rng1.sock\", \"ioeventfds\": false }" || ok=1
         wait_log 'HOTPLUG-OK\|HOTPLUG-TIMEOUT' 30
         grep -q HOTPLUG-OK "$LOG" || ok=1
         api DELETE /device-passthrough/rng1 || ok=1
@@ -116,7 +119,7 @@ for mode in $MODES; do
         vm_config noshare '[]' 1
         start_fc
         wait_log READY-FOR-HOTPLUG 30 || ok=1
-        if api PUT /device-passthrough/rng1 "{ \"id\": \"rng1\", \"socket\": \"$WORK/rng1.sock\" }"; then
+        if api PUT /device-passthrough/rng1 "{ \"id\": \"rng1\", \"socket\": \"$WORK/rng1.sock\", \"ioeventfds\": false }"; then
             ok=1
         fi
         grep -q 'map shared' "$WORK/api.out" || ok=1
