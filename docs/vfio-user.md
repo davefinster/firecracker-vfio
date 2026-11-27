@@ -21,6 +21,11 @@ host device bound to `vfio-pci` is. Firecracker is the *client*:
 - BAR regions the server shares as file descriptors are mapped straight into
   the guest. Accesses anywhere else in a BAR trap, and the vCPU sends them to
   the server and waits for its reply.
+- Parts of BARs the server gives eventfds for
+  (`VFIO_USER_DEVICE_GET_REGION_IO_FDS`), typically doorbells, are registered
+  with KVM as ioeventfds: a guest write to one signals the server without
+  leaving the kernel, and the vCPU carries on at once. They follow the BAR when
+  the guest moves it.
 
 ## Attaching a device
 
@@ -40,7 +45,8 @@ or, in a config file:
 "device-passthrough": [{ "id": "rng0", "socket": "/run/rng0.sock" }]
 ```
 
-Exactly one of `sbdf` and `socket` must be set. PCI must be enabled
+Exactly one of `sbdf` and `socket` must be set. `"ioeventfds": false` stops
+Firecracker from asking the server for ioeventfds (see below). PCI must be enabled
 (`--enable-pci`), and the server must be listening when the device is attached:
 Firecracker connects at boot for devices configured before boot, and at the
 `PUT` for devices hot-plugged after boot.
@@ -52,6 +58,20 @@ was booted with one (or with a vhost-user block device). Otherwise the `PUT`
 fails with "A vfio-user device needs guest memory that it can map shared".
 Hot-plug and hot-unplug otherwise work as they do for host devices: a free PCIe
 root port (`pcie_hotplug_ports`), and `DELETE /device-passthrough/{id}`.
+
+## ioeventfds
+
+Without them, a doorbell is a trapped write: the vCPU stops until the server has
+processed the queue and replied. For a NIC that caps the packet rate at one
+packet per round trip, whatever the guest has queued. With them, the guest
+rings and continues, the server drains the queue on its own time, and with
+`VIRTIO_RING_F_EVENT_IDX` the guest rings again only when it has to.
+
+Firecracker asks every vfio-user server for them, for each BAR. A server that
+does not implement the request should reply with an error, and then has none.
+Servers built on the `vfio_user` crate's `Server` (0.1.8) reply with an error
+but leave the request's payload unread, which loses track of the stream: those
+need `"ioeventfds": false`.
 
 ## What a server must provide
 

@@ -12,7 +12,7 @@
 mod client;
 
 use std::fs::File;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,7 +26,7 @@ use vfio_bindings::bindings::vfio::{
 use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
 use vmm_sys_util::eventfd::EventFd;
 
-use super::backend::{VfioBackend, VfioRegionDesc};
+use super::backend::{VfioBackend, VfioIoEvent, VfioRegionDesc};
 use super::{VfioError, VfioRegionInfoCap, VfioRegionInfoCapSparseMmap, VfioRegionSparseMmapArea};
 use crate::logger::{debug, error, warn};
 use crate::utils::{u64_to_usize, usize_to_u64};
@@ -46,6 +46,15 @@ struct VfioUserRegion {
     sparse_areas: Vec<VfioRegionSparseMmapArea>,
 }
 
+/// An eventfd the server gave for writes to part of a BAR.
+#[derive(Debug)]
+struct VfioUserIoEvent {
+    bar: u8,
+    offset: u64,
+    datamatch: Option<(u64, u64)>,
+    fd: EventFd,
+}
+
 /// A device served over a vfio-user socket.
 #[derive(Debug)]
 pub struct VfioUserDevice {
@@ -57,6 +66,7 @@ pub struct VfioUserDevice {
     regions: Vec<VfioUserRegion>,
     msix_irq_count: u32,
     resettable: bool,
+    io_events: Vec<VfioUserIoEvent>,
     /// Set once the connection is unusable, so a dead server costs one error and not one per
     /// guest access.
     disconnected: AtomicBool,
@@ -66,13 +76,22 @@ pub struct VfioUserDevice {
 
 impl VfioUserDevice {
     /// Connect to the vfio-user server listening on `socket` and fetch the device's regions and
-    /// interrupts. The server has [`DEFAULT_TIMEOUT`] to answer each request.
-    pub fn connect(socket: &Path) -> Result<Self, VfioError> {
-        Self::connect_with_timeout(socket, DEFAULT_TIMEOUT)
+    /// interrupts, and with `ioeventfds` the eventfds it wants for its doorbells. The server has
+    /// [`DEFAULT_TIMEOUT`] to answer each request.
+    ///
+    /// Asking for ioeventfds is a request some servers cannot answer without losing track of
+    /// the stream: those built on the `vfio_user` crate's `Server` reply with an error but leave
+    /// the request's payload unread. Such servers need `ioeventfds` off.
+    pub fn connect(socket: &Path, ioeventfds: bool) -> Result<Self, VfioError> {
+        Self::connect_with_timeout(socket, DEFAULT_TIMEOUT, ioeventfds)
     }
 
     /// [`Self::connect`] with a timeout of `timeout` for each request.
-    pub fn connect_with_timeout(socket: &Path, timeout: Duration) -> Result<Self, VfioError> {
+    pub fn connect_with_timeout(
+        socket: &Path,
+        timeout: Duration,
+        ioeventfds: bool,
+    ) -> Result<Self, VfioError> {
         debug!("vfio-user: connecting to {}", socket.display());
         let connect_err = |err| VfioError::VfioUserConnect(socket.to_path_buf(), err);
         let mut client = Client::connect(socket, timeout).map_err(connect_err)?;
@@ -104,6 +123,35 @@ impl VfioUserDevice {
             regions.push(region);
         }
 
+        // Doorbells the server wants as eventfds, for the BARs.
+        let mut io_events = Vec::new();
+        for bar in 0..VFIO_PCI_NUM_REGIONS.min(6) {
+            if !ioeventfds || regions[bar as usize].size == 0 {
+                continue;
+            }
+            for io_fd in client.region_io_fds(bar).map_err(connect_err)? {
+                let datamatch = match (io_fd.datamatch, io_fd.size) {
+                    (None, _) => None,
+                    (Some(value), size @ (1 | 2 | 4 | 8)) => Some((value, size)),
+                    (Some(_), size) => {
+                        warn!("vfio-user: ignoring a datamatch ioeventfd {size} bytes wide");
+                        continue;
+                    }
+                };
+                debug!(
+                    "vfio-user: ioeventfd for BAR{bar} at {:#x} (datamatch {datamatch:?})",
+                    io_fd.offset
+                );
+                io_events.push(VfioUserIoEvent {
+                    bar: u8::try_from(bar).unwrap(),
+                    offset: io_fd.offset,
+                    datamatch,
+                    // SAFETY: the file is an eventfd the server sent, owned only here.
+                    fd: unsafe { EventFd::from_raw_fd(io_fd.fd.into_raw_fd()) },
+                });
+            }
+        }
+
         let msix_irq_count = client
             .irq_count(VFIO_PCI_MSIX_IRQ_INDEX)
             .map_err(connect_err)?;
@@ -116,6 +164,7 @@ impl VfioUserDevice {
             regions,
             msix_irq_count,
             resettable,
+            io_events,
             disconnected: AtomicBool::new(false),
             access_errors: AtomicU64::new(0),
         })
@@ -319,6 +368,18 @@ impl VfioBackend for VfioUserDevice {
     fn is_kernel(&self) -> bool {
         false
     }
+
+    fn io_events(&self) -> Vec<VfioIoEvent<'_>> {
+        self.io_events
+            .iter()
+            .map(|e| VfioIoEvent {
+                bar: e.bar,
+                offset: e.offset,
+                datamatch: e.datamatch,
+                fd: &e.fd,
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -519,8 +580,9 @@ mod tests {
         let socket = socket_path("device");
         let (seen, handle) = serve(&socket);
 
-        VfioUserDevice::connect(Path::new("/nonexistent/vfio-user.sock")).unwrap_err();
-        let device = VfioUserDevice::connect(&socket).unwrap();
+        VfioUserDevice::connect(Path::new("/nonexistent/vfio-user.sock"), false).unwrap_err();
+        // The test server is the crate's: no ioeventfds.
+        let device = VfioUserDevice::connect(&socket, false).unwrap();
         assert_eq!(device.socket(), socket.as_path());
         assert!(!device.is_kernel());
         assert_eq!(device.msix_irq_count(), MSIX_COUNT);
@@ -591,7 +653,7 @@ mod tests {
     fn test_vfio_user_device_server_gone() {
         let socket = socket_path("gone");
         let (_seen, handle) = serve(&socket);
-        let device = VfioUserDevice::connect(&socket).unwrap();
+        let device = VfioUserDevice::connect(&socket, false).unwrap();
 
         let mut data = [0u8; 4];
         device.region_read(0, &mut data, 0);
@@ -615,7 +677,7 @@ mod tests {
     fn test_vfio_user_device_error_reply() {
         let socket = socket_path("error");
         let (seen, handle) = serve(&socket);
-        let device = VfioUserDevice::connect(&socket).unwrap();
+        let device = VfioUserDevice::connect(&socket, false).unwrap();
 
         // The server answers with a bare error header. The access fails on its own: it reads as
         // all ones, and the connection carries on.
@@ -640,7 +702,7 @@ mod tests {
     fn test_vfio_user_device_server_hangs() {
         let socket = socket_path("hang");
         let (_seen, handle) = serve(&socket);
-        let device = VfioUserDevice::connect_with_timeout(&socket, TIMEOUT).unwrap();
+        let device = VfioUserDevice::connect_with_timeout(&socket, TIMEOUT, false).unwrap();
 
         // The server takes longer than the timeout: the access gives up, and the device is gone.
         let mut data = [0u8; 4];
