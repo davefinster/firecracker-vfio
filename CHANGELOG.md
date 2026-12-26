@@ -14,8 +14,8 @@ and this project adheres to
   another process and served over a vfio-user socket, by setting `socket`
   instead of `sbdf` in `PUT /device-passthrough/{id}`. Guest memory is backed by
   a shared memfd when one is configured before boot. Doorbells the server gives
-  eventfds for (`VFIO_USER_DEVICE_GET_REGION_IO_FDS`) are registered with KVM
-  as ioeventfds; `"ioeventfds": false` stops Firecracker asking for them, which
+  eventfds for (`VFIO_USER_DEVICE_GET_REGION_IO_FDS`) are registered with KVM as
+  ioeventfds; `"ioeventfds": false` stops Firecracker asking for them, which
   servers that cannot answer the request need. vCPU threads may now call
   `sendto` and `recvfrom`, and the VMM thread `setsockopt` for socket timeouts.
   See [vfio-user devices](docs/vfio-user.md).
