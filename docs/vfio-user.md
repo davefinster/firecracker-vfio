@@ -52,12 +52,18 @@ Firecracker connects at boot for devices configured before boot, and at the
 `PUT` for devices hot-plugged after boot.
 
 Before boot, a vfio-user device makes Firecracker back guest memory with a
-memfd mapped shared, as a vhost-user block device does, so that it can be sent
-to the server. Hot-plugging a vfio-user device therefore needs a microVM that
-was booted with one (or with a vhost-user block device). Otherwise the `PUT`
-fails with "A vfio-user device needs guest memory that it can map shared".
-Hot-plug and hot-unplug otherwise work as they do for host devices: a free PCIe
-root port (`pcie_hotplug_ports`), and `DELETE /device-passthrough/{id}`.
+memfd mapped shared, so that it can be sent to the server. A vhost-user block
+device and a [`SharedMemfd` memory backend](snapshotting/shared-memfd.md) do the
+same. Hot-plugging a vfio-user device needs a microVM that was booted with one
+of the three. Otherwise the `PUT` fails with "A vfio-user device needs guest
+memory that it can map shared". Hot-plug and hot-unplug otherwise work as they
+do for host devices: a free PCIe root port (`pcie_hotplug_ports`), and
+`DELETE /device-passthrough/{id}`.
+
+A microVM restored from a snapshot is refused the same way, even with
+`SharedMemfd`. Its memory is shared, but pages are loaded on demand by a page
+fault handler, and the server's own mapping of the memfd does not go through it:
+the server would read pages that are not loaded yet as zeroes.
 
 ## ioeventfds
 

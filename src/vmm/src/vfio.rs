@@ -240,6 +240,11 @@ impl VfioDevice {
         config: DevicePassthroughConfig,
         sbdf: PciSBDF,
     ) -> Result<VfioDevice, VfioError> {
+        // The server maps guest memory by itself, as a vhost-user backend does. That also rules out
+        // memory which a page fault handler still has to populate: the server would read zeroes.
+        if !vm.vhost_user_memory_shareable() {
+            return Err(VfioError::GuestMemoryNotShareable);
+        }
         let device = VfioUserDevice::connect(socket, config.ioeventfds.unwrap_or(true))?;
         // Before the guest can enable bus mastering, so the device can always reach it.
         device.dma_map_guest_memory(vm.guest_memory())?;
@@ -1577,11 +1582,15 @@ pub fn vfio_create_kvm_vfio_device_and_vfio_container(
 #[cfg(test)]
 mod tests {
     use std::fs::OpenOptions;
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
     use std::sync::Mutex;
 
     use super::*;
+    use crate::arch::arch_memory_regions;
     use crate::pci::configuration::BarPrefetchable;
+    use crate::utils::mib_to_bytes;
+    use crate::vmm_config::machine_config::HugePageConfig;
+    use crate::vstate::memory::MemfdBacking;
     use crate::vstate::vm::tests::setup_vm;
 
     fn dummy_raw_bar_info(bar_value: u32, size: u64) -> VfioBarInfo {
@@ -3001,5 +3010,41 @@ mod tests {
         // Gone with the device.
         drop(device);
         assert!(!io_event_at(&vm, &doorbell, new + 0x3000));
+    }
+
+    #[test]
+    fn test_vfio_user_refuses_memory_served_by_a_page_fault_handler() {
+        // Nothing listens on this socket, so attaching gets as far as connecting only when
+        // guest memory is fine.
+        let socket = Path::new("/nonexistent/vfio-user.sock");
+        let attach = |vm: &Arc<KvmVm>| {
+            VfioDevice::new_user(
+                socket,
+                vm,
+                DevicePassthroughConfig::default(),
+                PciSBDF::new(0, 0, 1, 0),
+            )
+            .unwrap_err()
+        };
+
+        let mut vm = setup_vm();
+        let regions = arch_memory_regions(mib_to_bytes(128)).unwrap();
+        let total = regions.iter().map(|&(_, size)| size as u64).sum();
+        let memory = MemfdBacking::new(total, HugePageConfig::None)
+            .unwrap()
+            .allocate(&regions, false, HugePageConfig::None)
+            .unwrap();
+        vm.register_dram_memory_regions(memory).unwrap();
+        let mut vm = Arc::new(vm);
+        assert!(matches!(attach(&vm), VfioError::VfioUserConnect(..)));
+
+        // The same shared memory restored with `SharedMemfd`: the server maps the memfd without
+        // the userfaultfd, so it would read pages not populated yet as zeroes.
+        // Any descriptor will do, so that this also runs on hosts without userfaultfd.
+        let fd = EventFd::new(libc::EFD_NONBLOCK).unwrap().into_raw_fd();
+        // SAFETY: `fd` is open and nothing else owns it.
+        let uffd = unsafe { userfaultfd::Uffd::from_raw_fd(fd) };
+        Arc::get_mut(&mut vm).unwrap().set_uffd(Some(uffd));
+        assert!(matches!(attach(&vm), VfioError::GuestMemoryNotShareable));
     }
 }
