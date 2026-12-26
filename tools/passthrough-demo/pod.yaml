@@ -1,0 +1,32 @@
+# A pod to run either test from, on the node that has the device. It is privileged because it
+# needs /dev/kvm, /dev/vfio, and locked memory for all of the guest's.
+#
+# Replace NODE, REGISTRY and the tag (nic or gpu). Bind the device on the node first
+# (host-bind.sh).
+apiVersion: v1
+kind: Pod
+metadata:
+  name: passthrough-demo
+spec:
+  restartPolicy: Never
+  nodeName: NODE
+  terminationGracePeriodSeconds: 2
+  containers:
+    - name: demo
+      image: REGISTRY/passthrough-demo:gpu
+      securityContext:
+        privileged: true
+      volumeMounts:
+        - name: vfio
+          mountPath: /dev/vfio
+      resources:
+        requests:
+          cpu: 500m
+          memory: 1Gi
+        limits:
+          cpu: "4"
+          memory: 7Gi
+  volumes:
+    - name: vfio
+      hostPath:
+        path: /dev/vfio
